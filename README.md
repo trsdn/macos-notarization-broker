@@ -200,8 +200,8 @@ and packaging contract is:
   `profiles/locks/subvocal-Package.resolved`, including immutable revisions.
   SwiftPM uses `--only-use-versions-from-resolved-file`; a lock change requires
   broker review, even for the branch-based OutlookAX dependency.
-  FluidAudio is pinned to 0.17.7 at
-  `503b4bd1bbf7220882de39fe8ae6716aae4132da`. The removed
+  FluidAudio is pinned to 0.18.8 at
+  `7e73ea3099706a21cf06e478c4440d1e9cdd0830`. The removed
   InstrumentWorkshopKit (`design-system`) dependency is no longer authorized;
   the other five pins are unchanged.
 - Source plists at `Subvocal/Sources/Subvocal/Info.plist` and

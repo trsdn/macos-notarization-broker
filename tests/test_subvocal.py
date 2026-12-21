@@ -109,7 +109,7 @@ class SubvocalTests(unittest.TestCase):
             "identity": "fluidaudio",
             "kind": "remoteSourceControl",
             "location": "https://github.com/FluidInference/FluidAudio.git",
-            "state": {"revision": "503b4bd1bbf7220882de39fe8ae6716aae4132da", "version": "0.17.7"},
+            "state": {"revision": "7e73ea3099706a21cf06e478c4440d1e9cdd0830", "version": "0.18.8"},
         })
         for pin in lock["pins"]:
             self.assertRegex(pin["state"]["revision"], r"^[0-9a-f]{40}$")
