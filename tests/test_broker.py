@@ -86,6 +86,7 @@ class ProfileTests(unittest.TestCase):
                 "md2loop",
                 "openconnct",
                 "opendefendrwatchr",
+                "openlabelr",
                 "openlens",
                 "openswitchr",
                 "openwritr",
@@ -106,6 +107,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profiles["openzombr"]["repository_id"], 1350175894)
         self.assertEqual(profiles["openzonr"]["repository_id"], 1348990573)
         self.assertEqual(profiles["openconnct"]["repository_id"], 1342923126)
+        self.assertEqual(profiles["openlabelr"]["repository_id"], 1490496835)
         self.assertEqual(profiles["openswitchr"]["repository_id"], 1342585430)
         self.assertEqual(profiles["openwritr"]["repository_id"], 1165782217)
         self.assertEqual(profiles["ptionsplus"]["repository_id"], 1165009675)
@@ -318,7 +320,10 @@ class ProfileTests(unittest.TestCase):
         # HAL plug-in; openlens ships a camera system extension; better-kampfinsel
         # ships a Safari web extension appex; threemfquicklook ships two Quick Look
         # appex bundles, which are sandboxed, read-only and hold no network
-        # entitlement. Any new profile that embeds nested code must be added here
+        # entitlement; openlabelr ships two command-line helpers next to its main
+        # executable, a PDF page renderer and an Apple Intelligence client, both
+        # started only by the app, without entitlements, launchd jobs or bundles.
+        # Any new profile that embeds nested code must be added here
         # deliberately so the extra signing and validation surface is reviewed.
         profiles = broker.load_profiles()
         shipping = {
@@ -329,6 +334,7 @@ class ProfileTests(unittest.TestCase):
             {
                 "better-kampfinsel",
                 "openconnct",
+                "openlabelr",
                 "openlens",
                 "spacemender",
                 "threemfquicklook",
@@ -1553,8 +1559,11 @@ class BuildSettingsTests(unittest.TestCase):
 # the Command Line Tools that ship with Xcode on the runner image; the
 # openconnct-make adapter uses it to drive a committed Makefile, and the
 # compilers that Makefile invokes (clang, swiftc, libtool, lipo) come from the
-# same toolchain.
+# same toolchain. `cargo` is the Rust toolchain the runner image carries
+# preinstalled (rustup, rustc, cargo); the openlabelr-cargo adapter builds with
+# it and installs no toolchain or component of its own.
 PREINSTALLED_TOOLS = {
+    "cargo",
     "codesign",
     "ditto",
     "file",
@@ -1564,6 +1573,7 @@ PREINSTALLED_TOOLS = {
     "make",
     "plutil",
     "swift",
+    "swiftc",
     "xattr",
     "xcodebuild",
     "xcrun",
@@ -1615,13 +1625,23 @@ class XcodeSelectionTests(unittest.TestCase):
                 "synthetic", {"build_adapter": "md2loop-xcode", "xcode_major_version": 26}
             )
 
-    def test_only_openwritr_pins_an_xcode_major(self) -> None:
+    def test_a_cargo_profile_may_pin_an_xcode_major_for_its_swift_helpers(self) -> None:
+        broker.validate_xcode_major_policy(
+            "synthetic", {"build_adapter": "openlabelr-cargo", "xcode_major_version": 26}
+        )
+        with self.assertRaises(broker.BrokerError):
+            broker.validate_xcode_major_policy(
+                "synthetic", {"build_adapter": "openconnct-make", "xcode_major_version": 26}
+            )
+
+    def test_only_the_apple_intelligence_apps_pin_an_xcode_major(self) -> None:
         pinned = {
             name: profile["xcode_major_version"]
             for name, profile in broker.load_profiles().items()
             if "xcode_major_version" in profile
         }
-        self.assertEqual(pinned, {"openwritr": 26})
+        # Both link FoundationModels, which the runner's default Xcode does not have.
+        self.assertEqual(pinned, {"openlabelr": 26, "openwritr": 26})
 
     def test_link_guard_rejects_a_build_without_foundation_models(self) -> None:
         executable = Path("/build/OpenWritr")
@@ -2382,6 +2402,176 @@ class BuildAdapterTests(unittest.TestCase):
         self.assertEqual(stamped["CFBundleShortVersionString"], "1.2.3")
         self.assertEqual(stamped["CFBundleVersion"], "42")
 
+    def _openlabelr_source(self, root: Path, lock: bytes | None = None) -> Path:
+        profile = broker.get_profile("openlabelr")
+        source = root / "source"
+        (source / "apple").mkdir(parents=True)
+        (source / "assets").mkdir()
+        (source / "Cargo.toml").write_text('[package]\nname = "openlabelr"\n', encoding="utf-8")
+        (source / "Cargo.lock").write_bytes(
+            broker.safe_profile_path(profile["dependency_lock"]).read_bytes() if lock is None else lock
+        )
+        (source / "apple" / "openlabelr-apple.swift").write_text("// apple\n", encoding="utf-8")
+        (source / "apple" / "openlabelr-pdf.swift").write_text("// pdf\n", encoding="utf-8")
+        (source / "assets" / "OpenLabelr.icns").write_bytes(b"icns" + b"\0" * 16)
+        with (source / "assets" / "Info.plist").open("wb") as handle:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "app.openlabelr",
+                    "CFBundleIconFile": "OpenLabelr",
+                    "CFBundleShortVersionString": "__VERSION__",
+                    "CFBundleVersion": "__VERSION__",
+                    "LSMinimumSystemVersion": "11.0",
+                    "NSLocalNetworkUsageDescription": "kept",
+                },
+                handle,
+            )
+        return source
+
+    def test_openlabelr_builds_with_cargo_from_the_reviewed_lock(self) -> None:
+        profile = broker.get_profile("openlabelr")
+        developer_dir = Path("/Applications/Xcode_26.3.app/Contents/Developer")
+        calls: list[tuple[list[str], dict | None]] = []
+
+        def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append((command, kwargs.get("env")))
+            if command[:2] == ["cargo", "build"]:
+                target = Path(command[command.index("--target-dir") + 1])
+                binary = target / "aarch64-apple-darwin" / "release" / "openlabelr"
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"main")
+            if command[0] == "swiftc":
+                Path(command[command.index("-o") + 1]).write_bytes(b"helper")
+            stdout = "/System/Library/Frameworks/FoundationModels.framework/FoundationModels" if command[0] == "otool" else ""
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = self._openlabelr_source(Path(temporary))
+            work = Path(temporary) / "work"
+            work.mkdir()
+            with (
+                mock.patch.object(broker, "require_tools"),
+                mock.patch.object(broker, "find_xcode_developer_dir", return_value=developer_dir),
+                mock.patch.object(broker, "run", side_effect=fake_run),
+            ):
+                built = broker.build_openlabelr(source, work, profile, "1.2.3")
+
+            self.assertEqual(built, work / "OpenLabelr.app")
+            macos = built / "Contents" / "MacOS"
+            self.assertEqual(
+                sorted(path.name for path in macos.iterdir()),
+                ["openlabelr", "openlabelr-apple", "openlabelr-pdf"],
+            )
+            self.assertTrue((built / "Contents" / "Resources" / "OpenLabelr.icns").is_file())
+            with (built / "Contents" / "Info.plist").open("rb") as handle:
+                info = plistlib.load(handle)
+            self.assertFalse((source / "target").exists(), "the checkout stays pristine")
+
+        fetch, build, apple, pdf, otool = (command for command, _ in calls)
+        self.assertEqual(fetch[:3], ["cargo", "fetch", "--locked"])
+        self.assertEqual(build[:2], ["cargo", "build"])
+        for flag in ("--release", "--locked", "--offline"):
+            self.assertIn(flag, build)
+        self.assertEqual(build[build.index("--target") + 1], "aarch64-apple-darwin")
+        # cargo runs with the job's own environment; see the adapter for why no
+        # deployment target is forced on it.
+        self.assertIsNone(calls[1][1])
+        # Each helper names its own deployment target; swiftc would otherwise stamp
+        # the runner's macOS and the helper would not start anywhere older.
+        self.assertEqual(apple[apple.index("-target") + 1], "arm64-apple-macos26.0")
+        self.assertIn("-parse-as-library", apple)
+        self.assertEqual(pdf[pdf.index("-target") + 1], "arm64-apple-macos14.0")
+        for _, env in calls[2:4]:
+            self.assertEqual(env["DEVELOPER_DIR"], str(developer_dir))
+        self.assertEqual(otool[:2], ["otool", "-L"])
+        self.assertEqual(info["CFBundleShortVersionString"], "1.2.3")
+        self.assertEqual(info["CFBundleVersion"], "1.2.3")
+        self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
+        self.assertEqual(info["CFBundleExecutable"], "openlabelr")
+        self.assertEqual(info["NSLocalNetworkUsageDescription"], "kept")
+
+    def test_openlabelr_build_rejects_an_unreviewed_cargo_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = self._openlabelr_source(Path(temporary), lock=b"version = 4\n")
+            work = Path(temporary) / "work"
+            work.mkdir()
+            with (
+                mock.patch.object(broker, "require_tools"),
+                mock.patch.object(broker, "run", side_effect=AssertionError("must not build")),
+                self.assertRaisesRegex(broker.BrokerError, "reviewed broker dependency lock"),
+            ):
+                broker.build_openlabelr(source, work, broker.get_profile("openlabelr"), "1.2.3")
+
+    def test_openlabelr_build_rejects_a_lock_that_moves_during_compilation(self) -> None:
+        def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+            if command[:2] == ["cargo", "build"]:
+                manifest = Path(command[command.index("--manifest-path") + 1])
+                (manifest.parent / "Cargo.lock").write_bytes(b"version = 4\n")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = self._openlabelr_source(Path(temporary))
+            work = Path(temporary) / "work"
+            work.mkdir()
+            with (
+                mock.patch.object(broker, "require_tools"),
+                mock.patch.object(broker, "run", side_effect=fake_run),
+                self.assertRaisesRegex(broker.BrokerError, "changed during compilation"),
+            ):
+                broker.build_openlabelr(source, work, broker.get_profile("openlabelr"), "1.2.3")
+
+    def test_openlabelr_build_rejects_a_foreign_bundle_identifier(self) -> None:
+        def fake_run(command, **kwargs):  # type: ignore[no-untyped-def]
+            if command[:2] == ["cargo", "build"]:
+                target = Path(command[command.index("--target-dir") + 1])
+                binary = target / "aarch64-apple-darwin" / "release" / "openlabelr"
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"main")
+            if command[0] == "swiftc":
+                Path(command[command.index("-o") + 1]).write_bytes(b"helper")
+            stdout = "FoundationModels.framework" if command[0] == "otool" else ""
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = self._openlabelr_source(Path(temporary))
+            with (source / "assets" / "Info.plist").open("wb") as handle:
+                plistlib.dump({"CFBundleIdentifier": "com.example.other"}, handle)
+            work = Path(temporary) / "work"
+            work.mkdir()
+            with (
+                mock.patch.object(broker, "require_tools"),
+                mock.patch.object(broker, "find_xcode_developer_dir", return_value=Path("/x")),
+                mock.patch.object(broker, "run", side_effect=fake_run),
+                self.assertRaisesRegex(broker.BrokerError, "different bundle identifier"),
+            ):
+                broker.build_openlabelr(source, work, broker.get_profile("openlabelr"), "1.2.3")
+
+    def test_openlabelr_declares_exactly_its_two_helpers_without_entitlements(self) -> None:
+        profile = broker.get_profile("openlabelr")
+        self.assertEqual(profile["build_adapter"], "openlabelr-cargo")
+        self.assertEqual(profile["dependency_lock"], "locks/openlabelr-Cargo.lock")
+        self.assertEqual(profile["team_id"], "G69Z5BNY97")
+        self.assertEqual(
+            {spec["path"]: spec["identifier"] for spec in profile["nested_executables"]},
+            {
+                "Contents/MacOS/openlabelr-apple": "app.openlabelr.apple",
+                "Contents/MacOS/openlabelr-pdf": "app.openlabelr.pdf",
+            },
+        )
+        self.assertEqual(set(broker.OPENLABELR_HELPERS), {spec["path"] for spec in profile["nested_executables"]})
+        for relative in [profile["entitlements"]] + [s["entitlements"] for s in profile["nested_executables"]]:
+            with broker.safe_profile_path(relative).open("rb") as handle:
+                self.assertEqual(plistlib.load(handle), {})
+        # The app's updater looks for these names and nothing else.
+        self.assertEqual(
+            [artifact["name"] for artifact in profile["artifacts"]],
+            [
+                "OpenLabelr-v{version}-macOS-arm64.zip",
+                "OpenLabelr-v{version}-macOS-arm64.dmg",
+                "OpenLabelr-{version}.dmg",
+            ],
+        )
+
     def test_openconnct_build_rejects_an_unreviewed_update_lock(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "source"
@@ -2884,6 +3074,7 @@ class SourceAppIconTests(unittest.TestCase):
         self.assertEqual(
             declared,
             {
+                "openlabelr": "assets/OpenLabelr.icns",
                 "openwritr": "Resources/AppIcon.icns",
                 "openzonr": "Resources/AppIcon.icns",
             },

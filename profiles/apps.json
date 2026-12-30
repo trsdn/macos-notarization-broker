@@ -639,6 +639,56 @@
           "name": "ThreeMFQuickLook-v{version}-macOS-universal.dmg"
         }
       ]
+    },
+    "openlabelr": {
+      "repository": "trsdn/OpenLabelr",
+      "repository_id": 1490496835,
+      "build_adapter": "openlabelr-cargo",
+      "xcode_major_version": 26,
+      "dependency_lock": "locks/openlabelr-Cargo.lock",
+      "team_id": "G69Z5BNY97",
+      "bundle_name": "OpenLabelr.app",
+      "bundle_identifier": "app.openlabelr",
+      "bundle_display_name": "OpenLabelr",
+      "executable": "openlabelr",
+      "package_type": "APPL",
+      "app_icon": "assets/OpenLabelr.icns",
+      "architectures": [
+        "arm64"
+      ],
+      "minimum_system_version": "14.0",
+      "entitlements": "entitlements/openlabelr.plist",
+      "nested_executables": [
+        {
+          "path": "Contents/MacOS/openlabelr-apple",
+          "identifier": "app.openlabelr.apple",
+          "entitlements": "entitlements/openlabelr-helper.plist"
+        },
+        {
+          "path": "Contents/MacOS/openlabelr-pdf",
+          "identifier": "app.openlabelr.pdf",
+          "entitlements": "entitlements/openlabelr-helper.plist"
+        }
+      ],
+      "dmg_volume_name": "OpenLabelr",
+      "max_archive_bytes": 1073741824,
+      "max_uncompressed_bytes": 2147483648,
+      "max_files": 5000,
+      "artifacts": [
+        {
+          "type": "zip",
+          "name": "OpenLabelr-v{version}-macOS-arm64.zip"
+        },
+        {
+          "type": "dmg",
+          "name": "OpenLabelr-v{version}-macOS-arm64.dmg"
+        },
+        {
+          "type": "dmg",
+          "name": "OpenLabelr-{version}.dmg",
+          "copy_of": "OpenLabelr-v{version}-macOS-arm64.dmg"
+        }
+      ]
     }
   }
 }
