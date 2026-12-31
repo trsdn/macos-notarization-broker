@@ -326,6 +326,41 @@ package through the committed Makefile. Before `make` runs, the build step:
 It compares the lock again after the build. AppUpdater is linked in as object
 files, so the app contains no nested resource bundle.
 
+The `openlabelr` profile is the one Rust application. Its `openlabelr-cargo`
+adapter never runs the source repository's packaging script; it drives cargo
+the way the SwiftPM adapters drive `swift build`:
+
+- requires the source `Cargo.lock` to equal `locks/openlabelr-Cargo.lock` byte
+  for byte, both before and after compilation;
+- downloads with `cargo fetch --locked`, so only the crates that lock names are
+  fetched, each verified by cargo against the checksum the lock records;
+- compiles with `cargo build --release --locked --offline` into a directory
+  outside the checkout, so the compilation can neither change the lock nor
+  fetch anything further.
+
+cargo and rustc are the ones preinstalled on the runner image; the adapter
+installs no toolchain. As with every source build, crate build scripts and
+procedural macros of the locked dependencies execute in the `build` job, which
+is why that job holds no secrets; a lock change is therefore a reviewed change
+here.
+
+The bundle is assembled by the broker from the source's `assets/Info.plist`
+(identifier checked against the profile; version, executable, display name and
+minimum system written by the broker) and the declared icon. Two command-line
+helpers are compiled with `swiftc` from one source file each and declared as
+`nested_executables` beside the main executable: a PDF page renderer targeting
+the profile's minimum system, and an Apple Intelligence client targeting
+macOS 26, the first release with `FoundationModels`. The profile pins Xcode 26
+for them, and the build fails unless the Apple helper links `FoundationModels`.
+Both helpers are started only by the app, carry empty broker-owned
+entitlements, and are neither launchd jobs nor bundles. The app is not
+sandboxed and its own entitlements are empty as well.
+
+OpenLabelr's updater looks for `OpenLabelr-v{version}-macOS-arm64.dmg`, then
+`OpenLabelr-{version}.dmg`, so the profile publishes the second as a `copy_of`
+the notarized DMG. Before installing, the app itself requires the Developer ID
+team and the bundle identifier by code requirement.
+
 InstrumentWorkshopKit 1.5.1 is pinned at
 `9f58bdba169bc0013dd8b9ec80b85f65325ac678`, preserving the other dependency pins.
 Its resource declaration additionally uses `files`, a non-empty map of exact

@@ -171,6 +171,7 @@ def load_profiles() -> dict[str, Any]:
         "md2loop-xcode",
         "openconnct-make",
         "opendefendrwatchr-swiftpm",
+        "openlabelr-cargo",
         "openlens-xcode",
         "openswitchr-swiftpm",
         "openwritr-swiftpm",
@@ -462,7 +463,7 @@ def validate_nested_resource_bundle_policy(name: str, profile: dict[str, Any]) -
 
 
 def validate_xcode_major_policy(name: str, profile: dict[str, Any]) -> None:
-    """Validate the optional Xcode major version a SwiftPM profile must build with.
+    """Validate the optional Xcode major version a SwiftPM or Cargo profile must build with.
 
     The runner's default Xcode can lag the SDK an app needs. A build against an older SDK
     compiles `#if canImport(...)` code out of the app without any error, so a profile that
@@ -473,8 +474,10 @@ def validate_xcode_major_policy(name: str, profile: dict[str, Any]) -> None:
     major = profile["xcode_major_version"]
     if isinstance(major, bool) or not isinstance(major, int) or not 16 <= major <= 99:
         fail(f"Profile {name} must declare xcode_major_version as an integer from 16 to 99.")
-    if not profile["build_adapter"].endswith("-swiftpm"):
-        fail(f"Profile {name} may pin xcode_major_version only for a SwiftPM adapter.")
+    # The Cargo adapter compiles its Swift helpers with swiftc from the same DEVELOPER_DIR, so
+    # it pins an Xcode for the same reason a SwiftPM adapter does.
+    if not profile["build_adapter"].endswith(("-swiftpm", "-cargo")):
+        fail(f"Profile {name} may pin xcode_major_version only for a SwiftPM or Cargo adapter.")
 
 
 def find_xcode_developer_dir(major: int, applications: Path = Path("/Applications")) -> Path:
@@ -490,8 +493,8 @@ def find_xcode_developer_dir(major: int, applications: Path = Path("/Application
     return max(candidates)[1]
 
 
-def require_foundation_models_link(executable: Path) -> None:
-    """Fail when an OpenWritr build was compiled without the FoundationModels SDK.
+def require_foundation_models_link(executable: Path, product: str = "OpenWritr") -> None:
+    """Fail when a build was compiled without the FoundationModels SDK.
 
     OpenWritr guards Apple Intelligence with `#if canImport(FoundationModels)`. Built against an
     SDK older than macOS 26 it compiles without error but ships a build that can never offer
@@ -501,7 +504,7 @@ def require_foundation_models_link(executable: Path) -> None:
     linked = run(["otool", "-L", str(executable)], capture=True, display=False).stdout
     if "FoundationModels.framework" not in linked:
         fail(
-            "The OpenWritr executable does not link FoundationModels, so Apple Intelligence "
+            f"The {product} executable does not link FoundationModels, so Apple Intelligence "
             "was compiled out. Build with Xcode 26 or later."
         )
 
@@ -1590,6 +1593,133 @@ def build_openconnct(
     return app
 
 
+OPENLABELR_HELPERS = {
+    # Bundle path -> (source file, extra swiftc flags, deployment target or None for the
+    # profile's minimum system version).
+    "Contents/MacOS/openlabelr-apple": ("apple/openlabelr-apple.swift", ["-parse-as-library"], "26.0"),
+    "Contents/MacOS/openlabelr-pdf": ("apple/openlabelr-pdf.swift", [], None),
+}
+
+
+def build_openlabelr(source: Path, work: Path, profile: dict[str, Any], version: str) -> Path:
+    """Build OpenLabelr: a Rust application with two single-file Swift helpers.
+
+    The source repository's own packaging script is never run. Its committed build
+    definition is Cargo.toml plus Cargo.lock, so this adapter drives cargo the way the
+    SwiftPM adapters drive `swift build`: Cargo.lock has to equal the reviewed broker
+    lock byte for byte, `cargo fetch --locked` downloads exactly those crates from
+    crates.io (cargo verifies each against the checksum the lock records), and the
+    compilation itself runs `--locked --offline`, so it can neither move the lock nor
+    fetch anything else. cargo and rustc are preinstalled on the runner image; nothing
+    is installed. Like every source build, crate build scripts execute in this job,
+    which is why it holds no Apple credentials.
+
+    The helpers are plain swiftc compilations of one file each. Without an explicit
+    deployment target swiftc stamps the build machine's macOS as the minimum, and such
+    a helper does not start anywhere older, so both targets are set here: the PDF
+    renderer to the profile's minimum system version, the Apple Intelligence helper to
+    macOS 26, where FoundationModels first exists (the app offers it only there). The
+    helper must really link FoundationModels, so the profile pins an Xcode whose SDK
+    has it.
+    """
+    require_tools(["cargo", "swiftc"])
+    declared = {spec["path"] for spec in nested_executables(profile)}
+    if declared != set(OPENLABELR_HELPERS):
+        fail("The OpenLabelr profile must declare exactly the two helper executables.")
+    minimum = profile["minimum_system_version"]
+    expected_lock = safe_profile_path(profile["dependency_lock"])
+    lock = ensure_source_file(source, "Cargo.lock")
+    if lock.read_bytes() != expected_lock.read_bytes():
+        fail("OpenLabelr Cargo.lock differs from the reviewed broker dependency lock.")
+    manifest = ensure_source_file(source, "Cargo.toml")
+    info_source = ensure_source_file(source, "assets/Info.plist")
+    helper_sources = {
+        path: ensure_source_file(source, spec[0]) for path, spec in OPENLABELR_HELPERS.items()
+    }
+
+    triple = "aarch64-apple-darwin"
+    target_dir = work / "target"
+    # No MACOSX_DEPLOYMENT_TARGET: rustc's own floor for this target (macOS 11) is already
+    # below the profile's minimum, and forcing a newer one changes how the linker lays out
+    # the proc-macro libraries the build itself has to load.
+    run(["cargo", "fetch", "--locked", "--manifest-path", str(manifest)])
+    run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--offline",
+            "--manifest-path",
+            str(manifest),
+            "--target",
+            triple,
+            "--target-dir",
+            str(target_dir),
+        ],
+    )
+    if lock.read_bytes() != expected_lock.read_bytes():
+        fail("OpenLabelr dependency lock changed during compilation.")
+    executable = target_dir / triple / "release" / profile["executable"]
+    if executable.is_symlink() or not executable.is_file():
+        fail(f"cargo did not produce the expected executable: {executable}")
+
+    app = work / profile["bundle_name"]
+    macos = app / "Contents" / "MacOS"
+    resources = app / "Contents" / "Resources"
+    macos.mkdir(parents=True)
+    resources.mkdir(parents=True)
+    shutil.copy2(executable, macos / profile["executable"])
+
+    developer_dir = (
+        find_xcode_developer_dir(profile["xcode_major_version"])
+        if "xcode_major_version" in profile
+        else None
+    )
+    swift_env = {**os.environ, "DEVELOPER_DIR": str(developer_dir)} if developer_dir else None
+    for path, (_, flags, deployment_target) in OPENLABELR_HELPERS.items():
+        helper = app / path
+        run(
+            [
+                "swiftc",
+                "-O",
+                *flags,
+                "-target",
+                f"arm64-apple-macos{deployment_target or minimum}",
+                str(helper_sources[path]),
+                "-o",
+                str(helper),
+            ],
+            env=swift_env,
+        )
+        if helper.is_symlink() or not helper.is_file():
+            fail(f"swiftc did not produce the expected helper: {path}")
+    require_foundation_models_link(app / "Contents/MacOS/openlabelr-apple", "OpenLabelr Apple helper")
+
+    with info_source.open("rb") as handle:
+        info = plistlib.load(handle)
+    if not isinstance(info, dict):
+        fail("OpenLabelr assets/Info.plist must be a plist dictionary.")
+    if info.get("CFBundleIdentifier") != profile["bundle_identifier"]:
+        fail("OpenLabelr Info.plist names a different bundle identifier.")
+    # The source plist carries __VERSION__ placeholders that only the app's own packaging
+    # script substitutes, so the broker fills them in itself.
+    info.update(
+        {
+            "CFBundleExecutable": profile["executable"],
+            "CFBundleDisplayName": profile["bundle_display_name"],
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
+            "LSMinimumSystemVersion": minimum,
+        }
+    )
+    copy_app_icon(source, resources, profile, info)
+    with (app / "Contents" / "Info.plist").open("wb") as handle:
+        plistlib.dump(info, handle, sort_keys=True)
+    return app
+
+
 def build_better_kampfinsel(
     source: Path, work: Path, profile: dict[str, Any], version: str, build_number: str
 ) -> Path:
@@ -1748,6 +1878,8 @@ def command_build(args: argparse.Namespace) -> None:
             built_app = assemble_menu_bar_swiftpm(source, work, profile, version)
         elif adapter == "openzonr-swiftpm":
             built_app = assemble_menu_bar_swiftpm(source, work, profile, version)
+        elif adapter == "openlabelr-cargo":
+            built_app = build_openlabelr(source, work, profile, version)
         elif adapter == "openlens-xcode":
             built_app = build_openlens(source, work, profile, version, args.build_number)
         elif adapter == "openswitchr-swiftpm":
